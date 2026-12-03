@@ -113,7 +113,11 @@ pub(crate) fn figures_now() -> Option<Figures> {
 pub(crate) fn floors() -> Floors {
     static FLOORS: std::sync::OnceLock<Floors> = std::sync::OnceLock::new();
     *FLOORS.get_or_init(|| {
-        let default_commit = if crate::residency::small_commit_limit() { 2048 } else { COMMIT_FLOOR_MB };
+        let default_commit = if crate::residency::small_commit_limit() || crate::residency::small_host_ram() {
+            1024
+        } else {
+            COMMIT_FLOOR_MB
+        };
         let floors = floors_of_with(
             std::env::var("VICTORY_MEMORY_FLOOR_MB").ok().as_deref(),
             std::env::var("VICTORY_COMMIT_FLOOR_MB").ok().as_deref(),

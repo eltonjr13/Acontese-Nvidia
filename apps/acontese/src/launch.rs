@@ -166,7 +166,7 @@ fn apply_hardware_profile(v: &mut BTreeMap<String, String>, specs: HostSpecs) {
         set(v, "VICTORY_BUFFERS_AHEAD", "512");
         set(v, "VICTORY_TEXTURE_SOFT_MB", "2048");
         set(v, "VICTORY_PIPELINE_WORKERS", "2");
-        set(v, "VICTORY_COMMIT_FLOOR_MB", "2048");
+        set(v, "VICTORY_COMMIT_FLOOR_MB", "1024");
         set(v, "VICTORY_LIBRARY_KEEP_MB", "1024");
     }
     if small_vram {
@@ -641,7 +641,7 @@ mod tests {
         assert_eq!(var(&p, "VICTORY_LOWSPEC_ADAPTIVE"), Some("1"));
         assert_eq!(var(&p, "VICTORY_BUFFERS_AHEAD"), Some("512"));
         assert_eq!(var(&p, "VICTORY_PIPELINE_WORKERS"), Some("2"));
-        assert_eq!(var(&p, "VICTORY_COMMIT_FLOOR_MB"), Some("2048"));
+        assert_eq!(var(&p, "VICTORY_COMMIT_FLOOR_MB"), Some("1024"));
         assert_eq!(var(&p, "VICTORY_THIN_THREADS"), Some("3"));
         assert_eq!(var(&p, "VICTORY_VIEW_THREADS"), Some("2"));
     }

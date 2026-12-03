@@ -259,14 +259,10 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
         }
         // Under the soft floor of free physical memory a compile waits for
         // the ones running (there is one: with none it is let start) and is
-        // not put off, if on a pipeline worker. Over the commit floor, with
-        // none running there is nothing whose end would free memory: the PC
-        // is short of it for other reasons, and the compile is put off.
-        // A thread other than the pipeline workers (one the title may be
-        // waiting on) does not wait past its patience under the soft floor
-        // either: its compile is put off and made again later instead of
-        // holding that thread.
-        let impatient = !worker && began.elapsed() >= patience;
+        // not put off while commit is healthy; only if it still waits past
+        // WAIT_WORKER is it deferred. Over the commit floor, with none running
+        // or past patience, the compile is put off.
+        let impatient = !worker && began.elapsed() >= if verdict.refuses() { patience } else { WAIT_WORKER };
         if (verdict.refuses() && (state.running.is_empty() || began.elapsed() >= patience)) || impatient {
             if waited {
                 state.waited += 1;
