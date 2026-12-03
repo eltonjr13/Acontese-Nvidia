@@ -2887,8 +2887,17 @@ fn empty_working_set() -> bool {
 pub(crate) fn soft_budget() -> Option<u64> {
     static SOFT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *SOFT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_SOFT_MB").ok()?.trim().parse::<u64>().ok()?;
-        (mb > 0).then_some(mb << 20)
+        if let Some(v) = std::env::var("VICTORY_TEXTURE_SOFT_MB").ok() {
+            let mb = v.trim().parse::<u64>().ok()?;
+            return (mb > 0).then_some(mb << 20);
+        }
+        if crate::residency::small_vram() {
+            Some(1536 << 20)
+        } else if crate::residency::small_host_ram() {
+            Some(2048 << 20)
+        } else {
+            None
+        }
     })
 }
 

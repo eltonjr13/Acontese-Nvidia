@@ -1599,8 +1599,13 @@ fn worker_count(asked: Option<usize>, processors: usize) -> usize {
 }
 
 fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
+    worker_count_for_ram(asked, processors, limited_ram, false)
+}
+
+fn worker_count_for_ram(asked: Option<usize>, processors: usize, limited_ram: bool, small_ram: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
+        None if small_ram => (processors / 3).clamp(2, 3),
         None if limited_ram => (processors * 3 / 4).clamp(2, 8),
         None => (processors * 2 / 3).clamp(2, 16),
     }
@@ -1612,12 +1617,13 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         crate::indirect::early();
-        let workers = worker_count_for(
+        let workers = worker_count_for_ram(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::residency::limited_host_ram(),
+            crate::residency::small_host_ram(),
         );
         tracing::info!(workers, "pipeline workers");
         GENERAL_WORKERS.store(workers, Ordering::Relaxed);

@@ -142,6 +142,21 @@ fn system_commit_free() -> Option<u64> {
     Some((info.CommitLimit.saturating_sub(info.CommitTotal) as u64).saturating_mul(info.PageSize as u64))
 }
 
+pub(crate) fn drop_idle() -> u64 {
+    let shared_gone = {
+        let mut pool = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *pool)
+    };
+    let card_gone = {
+        let mut pool = CARD.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *pool)
+    };
+    let bytes = ((shared_gone.len() + card_gone.len()) as u64) * SIZE;
+    drop(shared_gone);
+    drop(card_gone);
+    bytes
+}
+
 fn trim_idle<T>(pool: &Mutex<Vec<T>>, keep: usize) {
     let gone = {
         let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());

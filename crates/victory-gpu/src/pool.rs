@@ -49,7 +49,16 @@ static BUFFER_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
-    let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
+    let limit = if host_low {
+        SPARE
+    } else {
+        let base = spares(memory, crate::host::keep_freed() && !pressure);
+        if small_spare_cap() && std::env::var_os("VICTORY_SPARE_BLOCKS").is_none() {
+            base.min(8)
+        } else {
+            base
+        }
+    };
     let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
     SPARES.store(texture_limit, Ordering::Relaxed);
     let critical = crate::residency::critical_commit();
@@ -80,10 +89,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-/// Caps empty texture blocks by the DXGI budget only with VICTORY_SPARE_SCALE=1.
+/// Caps empty texture blocks by the DXGI budget with `VICTORY_SPARE_SCALE=1`,
+/// or automatically on small VRAM / small host RAM (`VICTORY_SPARE_SCALE=0` opts out).
 fn spare_scale() -> bool {
     static SCALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SCALE.get_or_init(|| std::env::var_os("VICTORY_SPARE_SCALE").is_some_and(|v| v == "1"))
+    *SCALE.get_or_init(|| match std::env::var_os("VICTORY_SPARE_SCALE") {
+        Some(v) => v == "1",
+        None => crate::residency::small_vram() || crate::residency::small_host_ram(),
+    })
 }
 
 fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {
@@ -133,6 +146,11 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// empty blocks of textures kept while the card has room. They are the
 /// card's memory, which the system counts against the PC's commit: 64 of
 /// them are 4 GiB.
+fn small_spare_cap() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SMALL.get_or_init(|| crate::residency::small_vram() || crate::residency::small_host_ram())
+}
+
 fn spare_kept() -> usize {
     static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *KEPT.get_or_init(|| {

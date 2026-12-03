@@ -3293,14 +3293,18 @@ pub fn trim_spare_chunks() -> u64 {
 /// buffers in the same budget, the PC's memory the card may use, which can run out while the
 /// PC still has memory free. The bytes freed.
 fn free_all_spares() -> u64 {
-    let chunks: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    uav_pool::trim_uav_spare_pressure();
+    let mut chunks: Vec<(Chunk, u64)> = Vec::new();
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    for pool in [&SPARE, &SPARE_SHARED] {
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        count += spare.kept.len() as u64;
+        bytes += spare.bytes;
         spare.bytes = 0;
         spare.low = 0;
-        std::mem::take(&mut spare.kept)
-    };
-    let count = chunks.len() as u64;
-    let mut bytes: u64 = chunks.iter().map(|(_, s)| *s).sum();
+        chunks.extend(std::mem::take(&mut spare.kept));
+    }
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
@@ -3316,6 +3320,8 @@ fn free_all_spares() -> u64 {
     // Freed outside the locks.
     drop(chunks);
     drop(uploads);
+    bytes += send::trim_all();
+    bytes += crate::ahead::drop_idle();
     bytes
 }
 
@@ -15981,6 +15987,25 @@ impl Host {
     pub(crate) fn shared_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        let (made, freed) = make_or_free_and_retry(|| self.make_shared_buffer(size), free_all_spares);
+        if freed > 0 && made.is_ok() {
+            tracing::warn!(
+                size,
+                freed_mb = freed >> 20,
+                "a shared buffer refused for want of memory (0x8007000E) was made once the spares were freed"
+            );
+        }
+        match made {
+            Ok(made) => Some(made),
+            Err(e) => {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, size, "no shared buffer");
+                None
+            }
+        }
+    }
+
+    fn make_shared_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -16004,7 +16029,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
+        unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -16018,22 +16043,14 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     buffer_resident(&self.device, b)?;
                     buffer_mapped(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
+                    b.Map(0, None, Some(&mut data))?;
+                    Ok(())
+                })?;
+        }
+        let b = buffer.ok_or_else(windows::core::Error::empty)?;
         #[cfg(feature = "diagnostics")]
-        if made.is_ok()
-            && let Some(b) = &buffer
-        {
-            crate::book::made(b, || "a shared buffer".into());
-        }
-        match made {
-            Ok(()) => Some((buffer?, data.cast())),
-            Err(e) => {
-                tracing::warn!(error = %e, size, "no shared buffer");
-                None
-            }
-        }
+        crate::book::made(&b, || "a shared buffer".into());
+        Ok((b, data.cast()))
     }
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU

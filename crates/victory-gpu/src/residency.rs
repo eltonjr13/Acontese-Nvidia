@@ -96,7 +96,13 @@ fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
     }
     static FILES: OnceLock<Vec<Pagefile>> = OnceLock::new();
     let files = FILES.get_or_init(|| {
-        let files = pagefiles();
+        let active = active_pagefile_roots();
+        let all = pagefiles();
+        let files: Vec<Pagefile> = if active.is_empty() {
+            all
+        } else {
+            all.into_iter().filter(|f| active.contains(&f.root)).collect()
+        };
         let said: Vec<String> = files
             .iter()
             .map(|f| match f.max_mb {
@@ -121,23 +127,71 @@ fn commit_growth(status: &MEMORYSTATUSEX) -> u64 {
     if now >= next && NEXT.compare_exchange(next, now.saturating_add(5000), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
         // The pagefiles' size now: the commit limit less the RAM (near enough).
         let size_now = status.ullTotalPageFile.saturating_sub(status.ullTotalPhys);
-        let mut most = 0u64;
-        let mut room = 0u64;
-        let mut roots: Vec<&str> = Vec::new();
-        for file in files {
-            let Some((total, free)) = volume_space(&file.root) else { continue };
-            most += match file.max_mb {
-                Some(mb) => mb * MIB,
-                None => (3 * status.ullTotalPhys).max(4 * GIB).min(total / 8),
-            };
-            if !roots.contains(&file.root.as_str()) {
-                roots.push(&file.root);
-                room += free.saturating_sub(8 * GIB);
-            }
-        }
-        GROWTH.store(most.saturating_sub(size_now).min(room), Ordering::Relaxed);
+        let growth = compute_commit_growth(files, size_now, status.ullTotalPhys, volume_space);
+        GROWTH.store(growth, Ordering::Relaxed);
     }
     GROWTH.load(Ordering::Relaxed)
+}
+
+/// How much more active pagefiles can grow based on their caps and free disk space.
+fn compute_commit_growth(
+    files: &[Pagefile],
+    size_now: u64,
+    total_phys: u64,
+    mut space_of: impl FnMut(&str) -> Option<(u64, u64)>,
+) -> u64 {
+    let mut most = 0u64;
+    let mut room = 0u64;
+    let mut roots: Vec<&str> = Vec::new();
+    for file in files {
+        let Some((total, free)) = space_of(&file.root) else { continue };
+        most += match file.max_mb {
+            Some(mb) => mb * MIB,
+            None => (3 * total_phys).max(4 * GIB).min(total / 8),
+        };
+        if !roots.contains(&file.root.as_str()) {
+            roots.push(&file.root);
+            room += free.saturating_sub(8 * GIB);
+        }
+    }
+    most.saturating_sub(size_now).min(room)
+}
+
+/// Drive roots (`C:\`, ...) of pagefiles actually mounted by the Windows kernel.
+fn active_pagefile_roots() -> Vec<String> {
+    use windows_sys::Win32::System::ProcessStatus::{ENUM_PAGE_FILE_INFORMATION, K32EnumPageFilesW};
+    use windows_sys::core::BOOL;
+
+    unsafe extern "system" fn collect(
+        context: *mut std::ffi::c_void,
+        _info: *mut ENUM_PAGE_FILE_INFORMATION,
+        filename: windows_sys::core::PCWSTR,
+    ) -> BOOL {
+        if context.is_null() || filename.is_null() {
+            return 1;
+        }
+        // SAFETY: `filename` is NUL-terminated for the duration of the callback, and `context` is `&mut Vec<String>`.
+        let (roots, path) = unsafe {
+            let mut len = 0usize;
+            while *filename.add(len) != 0 {
+                len += 1;
+            }
+            (&mut *context.cast::<Vec<String>>(), String::from_utf16_lossy(std::slice::from_raw_parts(filename, len)))
+        };
+        let trimmed = path.strip_prefix(r"\??\").unwrap_or(&path);
+        if let Some(drive) = trimmed.get(..2).filter(|d| d.ends_with(':')) {
+            let root = format!(r"{}\", drive.to_ascii_uppercase());
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        1
+    }
+
+    let mut roots: Vec<String> = Vec::new();
+    // SAFETY: `collect` writes only into `roots`, which lives across the synchronous callback loop.
+    unsafe { K32EnumPageFilesW(Some(collect), (&raw mut roots).cast()) };
+    roots
 }
 
 /// A pagefile of the system's: its volume (`C:\`) and its largest size in MB
@@ -273,6 +327,29 @@ pub(crate) fn shared_is_small() -> bool {
 
 fn small_budget(budget: u64) -> bool {
     budget != 0 && budget < 10 * GIB
+}
+
+/// Whether the GPU's local VRAM budget is around 6 GiB or less (e.g. RTX 3050 6 GB).
+pub(crate) fn small_vram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| {
+        let Some(host) = crate::host::host() else { return false };
+        let small = host.video_memory().is_some_and(|[budget, ..]| is_small_vram_budget(budget));
+        if small {
+            tracing::info!("small local VRAM budget (<= 6.5 GiB): scaling VRAM caches and BAR windows");
+        }
+        small
+    })
+}
+
+fn is_small_vram_budget(budget: u64) -> bool {
+    budget != 0 && budget <= 6656 * MIB
+}
+
+/// Whether total OS commit limit (RAM + active pagefiles) is tight (<= 28 GiB).
+pub(crate) fn small_commit_limit() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPageFile <= 28 * GIB))
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
@@ -545,5 +622,20 @@ mod tests {
         assert_eq!(shared.map(|b| b >> 20), Some(7372));
         assert!(local.unwrap() < 8 * GIB);
         assert!(small_budget(shared.unwrap()));
+    }
+
+    #[test]
+    fn small_vram_matches_6gb_cards_and_excludes_8gb_plus() {
+        assert!(is_small_vram_budget(5234 * MIB));
+        assert!(is_small_vram_budget(6144 * MIB));
+        assert!(!is_small_vram_budget(7200 * MIB));
+        assert!(!is_small_vram_budget(0));
+    }
+
+    #[test]
+    fn commit_growth_ignores_unmounted_pagefiles_when_filtered_by_active() {
+        let active = [Pagefile { root: r"C:\".into(), max_mb: Some(8192) }];
+        let growth = compute_commit_growth(&active, 8192 * MIB, 16 * GIB, |_| Some((240 * GIB, 28 * GIB)));
+        assert_eq!(growth, 0);
     }
 }

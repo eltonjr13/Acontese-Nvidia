@@ -181,10 +181,24 @@ fn kept() -> u64 {
 /// in `host.rs`). The sweep calls this with the others.
 pub(super) fn trim() {
     let floor = if crate::residency::critical_commit() { 0 } else { 16 << 20 };
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
-        spare.remove(0);
+    trim_to(floor);
+}
+
+pub(super) fn trim_all() -> u64 {
+    trim_to(0)
+}
+
+fn trim_to(floor: u64) -> u64 {
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
+            freed.push(spare.remove(0));
+        }
     }
+    let bytes: u64 = freed.iter().map(|m| m.size).sum();
+    drop(freed);
+    bytes
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

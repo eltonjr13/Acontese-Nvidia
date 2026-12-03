@@ -76,11 +76,16 @@ impl Verdict {
 }
 
 /// The floors the switches name; a value that is not a number is the default.
+#[cfg(test)]
 pub(crate) fn floors_of(physical_mb: Option<&str>, commit_mb: Option<&str>) -> Floors {
+    floors_of_with(physical_mb, commit_mb, COMMIT_FLOOR_MB)
+}
+
+fn floors_of_with(physical_mb: Option<&str>, commit_mb: Option<&str>, default_commit_mb: u64) -> Floors {
     let mb = |v: Option<&str>, default: u64| {
         v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).saturating_mul(1 << 20)
     };
-    Floors { physical: mb(physical_mb, PHYSICAL_FLOOR_MB), commit: mb(commit_mb, COMMIT_FLOOR_MB) }
+    Floors { physical: mb(physical_mb, PHYSICAL_FLOOR_MB), commit: mb(commit_mb, default_commit_mb) }
 }
 
 /// Whether `size` more bytes may be taken. Unknown figures (the call failed)
@@ -108,9 +113,11 @@ pub(crate) fn figures_now() -> Option<Figures> {
 pub(crate) fn floors() -> Floors {
     static FLOORS: std::sync::OnceLock<Floors> = std::sync::OnceLock::new();
     *FLOORS.get_or_init(|| {
-        let floors = floors_of(
+        let default_commit = if crate::residency::small_commit_limit() { 2048 } else { COMMIT_FLOOR_MB };
+        let floors = floors_of_with(
             std::env::var("VICTORY_MEMORY_FLOOR_MB").ok().as_deref(),
             std::env::var("VICTORY_COMMIT_FLOOR_MB").ok().as_deref(),
+            default_commit,
         );
         tracing::info!(
             physical_mb = floors.physical >> 20,

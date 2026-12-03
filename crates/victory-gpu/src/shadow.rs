@@ -776,15 +776,13 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        // Unset: 4096 when the shared budget is small and card memory can be
-        // mapped; else 3072 on a small host, by itself: Windows lets a card
-        // share at most half the RAM, and the windows filled that on a 16 GB
-        // PC (RTX 3060) about a minute into the world: `0x8007000E` on a host
-        // command list, then a driver fault (issue #1520; PR #6, the
-        // launcher's auto of 85a529b, lost when the script became a shim).
+        // Unset: 1024 on a <= 6.5 GiB local VRAM card so BAR windows never
+        // crowd out textures and render targets; else 4096 when shared budget
+        // is small and card memory can be mapped; else 3072 on a small host.
         // An explicit `VICTORY_WINDOWS_BAR_MB` (0 included) decides as before.
-        // Bigger machines keep it off, as before.
-        let unset = if crate::residency::shared_is_small() {
+        let unset = if crate::residency::small_vram() {
+            1024
+        } else if crate::residency::shared_is_small() {
             4096
         } else if crate::residency::small_host_ram() {
             3072

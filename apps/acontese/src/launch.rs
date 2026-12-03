@@ -59,8 +59,16 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_MNK", "1"), ("VICTORY_MOUSE_CAPTURE", "1"), ("VICTORY_CONTROLS", "keyboard"),
 ];
 
-/// Threads de trabalho escaladas pelos núcleos lógicos do PC (`24` -> `12/8/8/8`; `12` -> `6/4/4/4`).
+/// Threads de trabalho escaladas pelos núcleos lógicos do PC (`24` -> `12/8/8/8`; `12` -> `6/4/4/4`; `<=8` -> `4/2/2/2`).
 fn default_threads(logical: usize) -> [(&'static str, usize); 4] {
+    if logical <= 8 {
+        return [
+            ("VICTORY_THIN_THREADS", (logical / 2).clamp(2, 4)),
+            ("VICTORY_VIEW_THREADS", 2),
+            ("VICTORY_UNDER_THREADS", 2),
+            ("VICTORY_LAND_THREADS", 2),
+        ];
+    }
     let view = (logical / 3).clamp(4, 8);
     [
         ("VICTORY_THIN_THREADS", (logical / 2).clamp(6, 12)),
@@ -68,6 +76,107 @@ fn default_threads(logical: usize) -> [(&'static str, usize); 4] {
         ("VICTORY_UNDER_THREADS", view),
         ("VICTORY_LAND_THREADS", view),
     ]
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HostSpecs {
+    ram_mb: u64,
+    vram_mb: u64,
+    logical_cores: usize,
+}
+
+impl HostSpecs {
+    fn detect() -> Self {
+        Self {
+            ram_mb: detect_ram_mb(),
+            vram_mb: detect_vram_mb(),
+            logical_cores: std::thread::available_parallelism().map_or(12, usize::from),
+        }
+    }
+}
+
+fn detect_ram_mb() -> u64 {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut m = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `m` has `dw_length` set to its exact byte size.
+    if unsafe { GlobalMemoryStatusEx(&raw mut m) } != 0 {
+        m.ull_total_phys >> 20
+    } else {
+        0
+    }
+}
+
+fn detect_vram_mb() -> u64 {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    // SAFETY: apenas consulta a VRAM dedicada das GPUs via DXGI.
+    unsafe {
+        let Ok(fabrica) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return 0;
+        };
+        let mut best = 0usize;
+        let mut i = 0;
+        while let Ok(placa) = fabrica.EnumAdapters1(i) {
+            i += 1;
+            let Ok(d) = placa.GetDesc1() else { continue };
+            if d.Flags & 2 != 0 {
+                continue;
+            }
+            best = best.max(d.DedicatedVideoMemory);
+        }
+        (best as u64) >> 20
+    }
+}
+
+fn apply_hardware_profile(v: &mut BTreeMap<String, String>, specs: HostSpecs) {
+    let set = |v: &mut BTreeMap<String, String>, k: &str, x: &str| drop(v.insert(k.to_owned(), x.to_owned()));
+    for (k, n) in default_threads(specs.logical_cores) {
+        set(v, k, &n.to_string());
+    }
+    let small_ram = specs.ram_mb > 0 && specs.ram_mb <= 20 * 1024;
+    let small_vram = specs.vram_mb > 0 && specs.vram_mb <= 6656;
+    if small_ram {
+        set(v, "VICTORY_LOWSPEC_ADAPTIVE", "1");
+        set(v, "VICTORY_SPARE_SCALE", "1");
+        set(v, "VICTORY_SPARE_BLOCKS", "8");
+        set(v, "VICTORY_BUFFERS_AHEAD", "512");
+        set(v, "VICTORY_TEXTURE_SOFT_MB", "2048");
+        set(v, "VICTORY_PIPELINE_WORKERS", "2");
+        set(v, "VICTORY_COMMIT_FLOOR_MB", "2048");
+        set(v, "VICTORY_LIBRARY_KEEP_MB", "1024");
+    }
+    if small_vram {
+        set(v, "VICTORY_WINDOWS_BAR_MB", "1024");
+        set(v, "VICTORY_SPARE_SCALE", "1");
+        set(v, "VICTORY_SPARE_BLOCKS", "8");
+        set(v, "VICTORY_TEXTURE_SOFT_MB", "1536");
+    } else if specs.vram_mb > 0 && specs.vram_mb <= 9 * 1024 {
+        set(v, "VICTORY_WINDOWS_BAR_MB", "2048");
+    }
 }
 
 /// As alturas de cena do Series S que o F1 oferece e o modo do DLSS de cada uma (a imagem é 1920x1080), como o
@@ -102,22 +211,29 @@ pub struct Plan {
 pub fn plan(cfg: &Launcher) -> Plan {
     let lines = settings::read(Path::new(&cfg.menu_file));
     let nvidia = crate::nvidia::check(Path::new(&cfg.nvidia_dir));
-    plan_de(cfg, &lines, nvidia)
+    plan_de_specs(cfg, &lines, nvidia, HostSpecs::detect())
 }
 
 /// [`plan`] com as linhas do arquivo de configurações já lidas e a conferência dos arquivos da NVIDIA já feita
 /// (os testes passam as duas).
+#[cfg(test)]
 fn plan_de(cfg: &Launcher, lines: &[(String, String)], nvidia: Result<(), String>) -> Plan {
+    plan_de_specs(
+        cfg,
+        lines,
+        nvidia,
+        HostSpecs { ram_mb: 32 * 1024, vram_mb: 12 * 1024, logical_cores: std::thread::available_parallelism().map_or(12, usize::from) },
+    )
+}
+
+fn plan_de_specs(cfg: &Launcher, lines: &[(String, String)], nvidia: Result<(), String>, specs: HostSpecs) -> Plan {
     fn migrate_dlss(d: &str) -> &str { if d == "ultraperformance" { "performance" } else { d } }
     fn migrate_s_res(r: &str) -> &str { if r == "360" { "540" } else { r } }
     let get = |k: &str| settings::saved(lines, k);
     let pos = |k: &str| lines.iter().rposition(|(n, _)| n == k);
     let mut v: BTreeMap<String, String> = DEFAULTS.iter().map(|(k, x)| ((*k).to_owned(), (*x).to_owned())).collect();
     let set = |v: &mut BTreeMap<String, String>, k: &str, x: &str| drop(v.insert(k.to_owned(), x.to_owned()));
-    let logical = std::thread::available_parallelism().map_or(12, usize::from);
-    for (k, n) in default_threads(logical) {
-        set(&mut v, k, &n.to_string());
-    }
+    apply_hardware_profile(&mut v, specs);
     let mut notes = Vec::new();
     let console = if get("VICTORY_MENU_CONSOLE") == Some("series-x") { "series-x" } else { "series-s" };
     let fps = get("VICTORY_MENU_FPS").and_then(|f| f.parse::<u32>().ok()).filter(|f| (1..=1000).contains(f)).unwrap_or(1000);
@@ -353,7 +469,7 @@ pub fn play(cfg: &Launcher) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Plan, plan_de};
+    use super::{HostSpecs, Plan, plan_de, plan_de_specs};
     use crate::config::Launcher;
 
     fn cfg() -> Launcher {
@@ -508,5 +624,25 @@ mod tests {
         assert_eq!(var(&p, "VICTORY_SAMPLED_EVICT"), None);
         assert_eq!(var(&p, "VICTORY_AMBIENT_SPECULAR"), Some("1"));
         assert_eq!(var(&p, "VICTORY_WINDOWS_BAR_MB"), Some("0"));
+    }
+
+    #[test]
+    fn perfil_16gb_ram_6gb_vram_escala_orcamentos_e_threads() {
+        let p = plan_de_specs(
+            &cfg(),
+            &[],
+            Ok(()),
+            HostSpecs { ram_mb: 16272, vram_mb: 6144, logical_cores: 6 },
+        );
+        assert_eq!(var(&p, "VICTORY_WINDOWS_BAR_MB"), Some("1024"));
+        assert_eq!(var(&p, "VICTORY_TEXTURE_SOFT_MB"), Some("1536"));
+        assert_eq!(var(&p, "VICTORY_SPARE_BLOCKS"), Some("8"));
+        assert_eq!(var(&p, "VICTORY_SPARE_SCALE"), Some("1"));
+        assert_eq!(var(&p, "VICTORY_LOWSPEC_ADAPTIVE"), Some("1"));
+        assert_eq!(var(&p, "VICTORY_BUFFERS_AHEAD"), Some("512"));
+        assert_eq!(var(&p, "VICTORY_PIPELINE_WORKERS"), Some("2"));
+        assert_eq!(var(&p, "VICTORY_COMMIT_FLOOR_MB"), Some("2048"));
+        assert_eq!(var(&p, "VICTORY_THIN_THREADS"), Some("3"));
+        assert_eq!(var(&p, "VICTORY_VIEW_THREADS"), Some("2"));
     }
 }
